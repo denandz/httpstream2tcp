@@ -1,5 +1,5 @@
 use clap::Parser;
-use futures::{SinkExt, StreamExt, channel::mpsc, future};
+use futures::{SinkExt, StreamExt, channel::mpsc};
 use http_body_util::StreamBody;
 use http_body_util::{BodyExt, Empty, combinators::BoxBody};
 use hyper::body::Body;
@@ -10,6 +10,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::io;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio_util::codec::{BytesCodec, FramedRead};
@@ -51,29 +52,44 @@ async fn echo(
     );
     match (req.method(), req.uri().path()) {
         (&Method::PUT, "/stream") => {
-            let s = TcpStream::connect(client_addr)
-                .await
-                .expect("Connection Failed");
-            let (s_read, s_write) = s.into_split();
+            let s = match TcpStream::connect(client_addr).await {
+                Err(e) => {
+                    eprintln!("[!] connection to {:?} failed: {:?}", client_addr, e);
+                    let mut failed = Response::new(empty());
+                    *failed.status_mut() = StatusCode::BAD_GATEWAY;
+                    return Ok(failed);
+                }
+                Ok(s) => s,
+            };
+            let (s_read, mut s_write) = s.into_split();
 
             let mut req_body = req.into_body();
             tokio::task::spawn(async move {
-                while let Some(foo) = req_body.frame().await {
-                    if foo.is_err() {
+                while let Some(frame) = req_body.frame().await {
+                    if frame.is_err() {
                         if verbose {
                             println!("[.] Ending client body read task");
                         }
                         break;
                     }
 
-                    let data = foo.unwrap().into_data();
+                    // Trailers carry no data.
+                    let data = match frame.unwrap().into_data() {
+                        Err(_) => continue,
+                        Ok(data) => data,
+                    };
+
+                    if data.is_empty() {
+                        continue;
+                    }
+
                     if verbose {
                         println!("-> {:?}", data);
                     }
 
-                    let n = s_write.try_write(&data.unwrap());
-                    if let Err(e) = n {
-                        eprintln!("[!] try_write error: {:?}", e);
+                    if let Err(e) = s_write.write_all(&data).await {
+                        eprintln!("[!] write to {:?} failed: {:?}", client_addr, e);
+                        break;
                     }
                 }
             });
@@ -82,20 +98,24 @@ async fn echo(
                 mpsc::channel::<Result<Frame<Bytes>, anyhow::Error>>(1);
 
             tokio::task::spawn(async move {
-                let mut server_stream = FramedRead::new(s_read, BytesCodec::new())
-                    .filter_map(|i| match i {
+                let mut server_stream =
+                    FramedRead::new(s_read, BytesCodec::new()).map(|i| match i {
                         Ok(i) => {
                             if verbose {
                                 println!("<- {:?}", i);
                             }
-                            future::ready(Some(i.freeze()))
+                            Ok(Ok(Frame::data(i.freeze())))
                         }
                         Err(e) => {
                             eprintln!("[!] failed to read from socket; error={e}");
-                            future::ready(None)
+                            // Report the socket error to the client rather than
+                            // ending the response.
+                            Ok(Err(anyhow::format_err!(
+                                "destination socket read failed: {e}",
+                                e = e,
+                            )))
                         }
-                    })
-                    .map(|i| Ok(Ok(Frame::data(i))));
+                    });
 
                 res_body_tx.send_all(&mut server_stream).await
             });
@@ -140,8 +160,20 @@ async fn main() -> io::Result<()> {
 
     // Continuously accept incoming connections
     loop {
-        let (stream, _) = listener.accept().await?;
-        let peer_addr = stream.peer_addr()?;
+        let (stream, _) = match listener.accept().await {
+            Err(e) => {
+                eprintln!("[!] accept failed: {:?}", e);
+                continue;
+            }
+            Ok(accepted) => accepted,
+        };
+        let peer_addr = match stream.peer_addr() {
+            Err(e) => {
+                eprintln!("[!] peer_addr failed: {:?}", e);
+                continue;
+            }
+            Ok(peer_addr) => peer_addr,
+        };
         let io = TokioIo::new(stream);
 
         // Spawn a tokio task to serve multiple connections concurrently
