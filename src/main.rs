@@ -61,6 +61,7 @@ async fn echo(
                 }
                 Ok(s) => s,
             };
+            let _ = s.set_nodelay(true);
             let (s_read, mut s_write) = s.into_split();
 
             let mut req_body = req.into_body();
@@ -99,7 +100,7 @@ async fn echo(
 
             tokio::task::spawn(async move {
                 let mut server_stream =
-                    FramedRead::new(s_read, BytesCodec::new()).map(|i| match i {
+                    FramedRead::with_capacity(s_read, BytesCodec::new(), 32768).map(|i| match i {
                         Ok(i) => {
                             if verbose {
                                 println!("<- {:?}", i);
@@ -174,6 +175,7 @@ async fn main() -> io::Result<()> {
             }
             Ok(peer_addr) => peer_addr,
         };
+        let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
 
         // Spawn a tokio task to serve multiple connections concurrently
