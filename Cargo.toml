@@ -10,11 +10,8 @@ hyper = { version = "1", features = ["full"] }
 tokio = { version = "1", features = ["full"] }
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["full"] }
-futures-util = "0.3.31"
 tokio-util = "0.7.15"
-tokio-stream = "0.1.17"
 futures = "0.3.31"
 rustls = "0.23"
-rustls-pemfile = "2"
 rustls-pki-types = "1"
 tokio-rustls = "0.26"
