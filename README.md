@@ -6,6 +6,17 @@ By default, this utility will forward any data sent to `<server>:3000/stream` vi
 
 This utility is built using the Rust Hyper HTTP library, and currently supports HTTP/1.1. 
 
+## TLS Support
+
+Enabled TLS by passing `--cert` and `--key` (separate PEM files), or `--certkey` (a single PEM file containing both the certificate and private key):
+
+```
+httpstream2tcp --cert server.pem --key server.key -c 127.0.0.1:22
+httpstream2tcp --certkey combined.pem -c 127.0.0.1:22
+```
+
+With TLS enabled, connect with `curl --cacert ca.pem -T . -N https://127.0.0.1:3000/stream` (or `-k` to skip verification for self-signed certs). Without any certificate flags, the server runs in http mode.
+
 ## Example Usage - Simple Network Port Forward
 
 Run HTTPStream2TCP with `cargo run -- -v -c 127.0.0.1:1234` to forward data from the stream to TCP port 1234 on localhost:
@@ -46,6 +57,9 @@ Options:
   -p, --port <PORT>                      Port to listen on. [default: 3000]
   -c, --client-address <CLIENT_ADDRESS>  IP to connect to. [default: 127.0.0.1:22]
   -v, --verbose                          Verbose mode.
+      --cert <CERT>                      Path to PEM-encoded certificate file. Requires --key.
+      --key <KEY>                        Path to PEM-encoded private key file. Requires --cert.
+      --certkey <CERTKEY>                Path to PEM file containing both certificate and private key in one file.
   -h, --help                             Print help
   -V, --version                          Print version
 ``` 

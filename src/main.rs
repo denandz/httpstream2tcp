@@ -1,3 +1,4 @@
+use anyhow::Context;
 use clap::Parser;
 use futures::{SinkExt, StreamExt, channel::mpsc};
 use http_body_util::StreamBody;
@@ -8,11 +9,16 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use rustls::ServerConfig;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::{BytesCodec, FramedRead};
 
 #[derive(Parser)]
@@ -36,6 +42,74 @@ struct Args {
     client_address: String,
     #[clap(short, long, help = "Verbose mode.")]
     verbose: bool,
+    #[clap(
+        long,
+        help = "Path to PEM-encoded certificate file. Requires --key.",
+        requires = "key",
+        conflicts_with = "certkey"
+    )]
+    cert: Option<PathBuf>,
+    #[clap(
+        long,
+        help = "Path to PEM-encoded private key file. Requires --cert.",
+        requires = "cert"
+    )]
+    key: Option<PathBuf>,
+    #[clap(
+        long,
+        help = "Path to PEM file containing both certificate and private key in one file.",
+        conflicts_with_all = ["cert", "key"]
+    )]
+    certkey: Option<PathBuf>,
+}
+
+/// Build a rustls `ServerConfig` from PEM cert + key files (separate or combined).
+fn build_tls_config(
+    cert_path: Option<&PathBuf>,
+    key_path: Option<&PathBuf>,
+    certkey_path: Option<&PathBuf>,
+) -> anyhow::Result<ServerConfig> {
+    let (certs, key) = if let Some(ck_path) = certkey_path {
+        // Single file with both cert and key.
+        // CertificateDer::pem_file_iter skips private keys automatically.
+        let certs: Vec<_> = CertificateDer::pem_file_iter(ck_path)
+            .with_context(|| format!("failed to open {}", ck_path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("failed to parse certificates from {}", ck_path.display()))?;
+
+        if certs.is_empty() {
+            anyhow::bail!("no certificate found in {}", ck_path.display());
+        }
+
+        // PrivateKeyDer::from_pem_file reads the first PKCS#1, PKCS#8, or SEC1 key
+        // and skips certificate blocks automatically.
+        let key = PrivateKeyDer::from_pem_file(ck_path)
+            .with_context(|| format!("failed to load private key from {}", ck_path.display()))?;
+
+        (certs, key)
+    } else if let (Some(c_path), Some(k_path)) = (cert_path, key_path) {
+        // Separate cert and key files.
+        let certs: Vec<_> = CertificateDer::pem_file_iter(c_path)
+            .with_context(|| format!("failed to open {}", c_path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("failed to parse certificates from {}", c_path.display()))?;
+
+        if certs.is_empty() {
+            anyhow::bail!("no certificate found in {}", c_path.display());
+        }
+
+        let key = PrivateKeyDer::from_pem_file(k_path)
+            .with_context(|| format!("failed to load private key from {}", k_path.display()))?;
+
+        (certs, key)
+    } else {
+        anyhow::bail!("no TLS configuration provided");
+    };
+
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    Ok(config)
 }
 
 async fn echo(
@@ -145,7 +219,27 @@ fn empty() -> BoxBody<Bytes, anyhow::Error> {
 #[tokio::main()]
 async fn main() -> io::Result<()> {
     let args = Args::parse();
-    println!("[.] Listening on {}:{}", args.address, args.port);
+
+    // Build TLS config if any cert/key options were provided.
+    let tls_acceptor: Option<Arc<TlsAcceptor>> = if args.cert.is_some() || args.certkey.is_some() {
+        let config =
+            match build_tls_config(args.cert.as_ref(), args.key.as_ref(), args.certkey.as_ref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[!] Failed to build TLS config: {e:#}");
+                    std::process::exit(1);
+                }
+            };
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        println!("[.] TLS enabled");
+        println!("[.] Listening on https://{}:{}", args.address, args.port);
+        Some(Arc::new(acceptor))
+    } else {
+        println!("[.] TLS disabled (cleartext)");
+        println!("[.] Listening on http://{}:{}", args.address, args.port);
+        None
+    };
+
     println!("[.] Will connect to {}", args.client_address);
 
     let bind_address: Ipv4Addr = args
@@ -176,6 +270,31 @@ async fn main() -> io::Result<()> {
             Ok(peer_addr) => peer_addr,
         };
         let _ = stream.set_nodelay(true);
+
+        // If TLS is configured, perform the handshake in a spawned task before serving.
+        if let Some(acceptor) = tls_acceptor.clone() {
+            tokio::task::spawn(async move {
+                let tls_stream = match acceptor.accept(stream).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[!] TLS handshake failed from {peer_addr:?}: {e:?}");
+                        return;
+                    }
+                };
+                let io = TokioIo::new(tls_stream);
+                if let Err(err) = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req| echo(req, client_addr, peer_addr, args.verbose)),
+                    )
+                    .await
+                {
+                    eprintln!("[!] Error serving connection: {err:?}");
+                }
+            });
+            continue;
+        }
+
         let io = TokioIo::new(stream);
 
         // Spawn a tokio task to serve multiple connections concurrently
