@@ -99,8 +99,8 @@ async fn echo(
                 mpsc::channel::<Result<Frame<Bytes>, anyhow::Error>>(1);
 
             tokio::task::spawn(async move {
-                let mut server_stream =
-                    FramedRead::with_capacity(s_read, BytesCodec::new(), 32768).map(|i| match i {
+                let mut server_stream = FramedRead::with_capacity(s_read, BytesCodec::new(), 32768)
+                    .map(|i| match i {
                         Ok(i) => {
                             if verbose {
                                 println!("<- {:?}", i);
