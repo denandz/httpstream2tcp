@@ -191,7 +191,10 @@ async fn scripted_write_response_sequence() {
 
     // Write 'hello' -> receive 'hello response'.
     let mut payload = Bytes::from("hello");
-    upload_tx.send(Ok(Frame::data(payload.clone()))).await.unwrap();
+    upload_tx
+        .send(Ok(Frame::data(payload.clone())))
+        .await
+        .unwrap();
 
     assert_eq!(
         recv_until(&mut tcp_service.received, payload.len()).await,
@@ -209,7 +212,10 @@ async fn scripted_write_response_sequence() {
 
     // Write 'hello two' -> receive three separate responses.
     payload = Bytes::from("hello two");
-    upload_tx.send(Ok(Frame::data(payload.clone()))).await.unwrap();
+    upload_tx
+        .send(Ok(Frame::data(payload.clone())))
+        .await
+        .unwrap();
     assert_eq!(
         recv_until(&mut tcp_service.received, payload.len()).await,
         payload,
